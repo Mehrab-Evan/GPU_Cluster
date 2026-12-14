@@ -12,4 +12,4 @@ source /home/cluster/cloud_workspace/.venv/bin/activate
 
 echo "Running CIFAR-100 ResNet50 Benchmark (1-Node) on $(hostname)"
 cd /home/cluster/cloud_workspace
-python3 src/resnet50_cifar100_benchmark.py
+python3 src/resnet50_cifar100_benchmark.py --batch-size 128 --grad-accum 16 --amp

@@ -24,5 +24,5 @@ srun bash -c '
         --rdzv_id=$SLURM_JOB_ID \
         --rdzv_backend=c10d \
         --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
-        src/resnet50_cifar100_benchmark.py
+        src/resnet50_cifar100_benchmark.py --batch-size 128 --grad-accum 16 --amp
 '
