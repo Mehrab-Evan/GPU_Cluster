@@ -1,0 +1,43 @@
+# Slurm Configuration for 2-Node RTX 3050 GPU Cluster
+ClusterName=rtx3050-cloud
+SlurmctldHost=__MASTER_HOSTNAME__(__MASTER_IP__)
+
+# Authentication & Process Tracking
+AuthType=auth/munge
+CryptoType=crypto/munge
+ProctrackType=proctrack/cgroup
+TaskPlugin=task/cgroup,task/affinity
+
+# Scheduling & GPU Resource Allocation
+SchedulerType=sched/backfill
+SelectType=select/cons_tres
+SelectTypeParameters=CR_Core_Memory
+GresTypes=gpu
+
+# Logging & State
+SlurmUser=slurm
+SlurmdUser=root
+SlurmctldPort=6817
+SlurmdPort=6818
+StateSaveLocation=/var/spool/slurmctld
+SlurmdSpoolDir=/var/spool/slurmd
+SlurmctldPidFile=/run/slurmctld.pid
+SlurmdPidFile=/run/slurmd.pid
+SlurmctldLogFile=/var/log/slurm/slurmctld.log
+SlurmdLogFile=/var/log/slurm/slurmd.log
+
+# Timeouts & Reliability
+SlurmctldTimeout=120
+SlurmdTimeout=300
+InactiveLimit=0
+MinJobAge=300
+KillWait=30
+Waittime=0
+ReturnToService=2
+
+# Compute Nodes (Update CPUs/RealMemory if your PCs differ; Slurm auto-detects if needed)
+NodeName=__MASTER_HOSTNAME__ NodeAddr=__MASTER_IP__ CPUs=8 RealMemory=15000 Gres=gpu:__GPU_TYPE__:1 State=UNKNOWN
+NodeName=__WORKER_HOSTNAME__ NodeAddr=__WORKER_IP__ CPUs=8 RealMemory=15000 Gres=gpu:__GPU_TYPE__:1 State=UNKNOWN
+
+# Default Partition
+PartitionName=gpu Nodes=__MASTER_HOSTNAME__,__WORKER_HOSTNAME__ Default=YES MaxTime=INFINITE State=UP

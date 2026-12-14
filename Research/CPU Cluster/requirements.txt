@@ -1,0 +1,28 @@
+# ── Core ML Framework ─────────────────────────────────────────────────────────
+torch
+torchvision
+torchaudio
+
+# ── LLM / NLP (GPT-2 now, ready for LLM / VLM later) ─────────────────────────
+transformers
+datasets
+accelerate
+tokenizers
+
+# ── Data & Scientific Computing ───────────────────────────────────────────────
+numpy
+pandas
+scipy
+scikit-learn
+
+# ── Visualization & Charts (for paper figures, analysis) ──────────────────────
+matplotlib
+seaborn
+Pillow
+
+# ── Visualization & Live Training Dashboard ───────────────────────────────────
+tensorboard
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
+tqdm
+psutil

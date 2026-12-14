@@ -1,0 +1,252 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage{flafter}
+\usepackage{placeins}
+
+% Relative figure path definition
+\graphicspath{{figures/}}
+
+\begin{document}
+
+\title{Communication Amortization in Distributed CPU Training over Fast Ethernet: A Tri-Modal Empirical Study}
+
+\author{
+\IEEEauthorblockN{Mohammad Shamsuddoha Shams}
+\IEEEauthorblockA{Department of Computer Science and Engineering\\
+Your University Name\\
+Email: your.email@university.edu}
+}
+
+\maketitle
+
+\begin{abstract}
+Modern distributed deep learning frameworks assume high-bandwidth datacenter interconnects (such as InfiniBand, NVLink, or Thunderbolt meshes) that are financially inaccessible to budget-constrained academic laboratories. When deployed naively ($K=1$) on commodity desktop workstations interconnected over legacy 100~Mbps Fast Ethernet (a $12.5\text{ MB/s}$ theoretical physical ceiling), synchronous Distributed Data Parallel (DDP) training suffers catastrophic negative scaling, degrading to $0.14\times$ on ResNet-18 (Vision), $0.21\times$ on Whisper-Tiny (Voice/Speech), and $0.24\times$ on GPT-2 Small (LLM) relative to single-node baseline execution, with $94.1\%\text{--}97.7\%$ of step duration stalled on collective gradient synchronization.
+
+We present a controlled bare-metal tri-modal empirical study proving that algorithmic communication amortization via gradient accumulation with PyTorch's \texttt{model.no\_sync()} context inverts this bottleneck without hardware investment. Across an identical 2-node Intel Core i7-12700 cluster (12 physical cores and 12 compute threads per node, 14.88~GB DDR4 RAM per host), distributed training surpasses single-node parity at $K=8$ for GPT-2 Small ($1.07\times$) and $K=16$ for Whisper-Tiny ($1.33\times$) and ResNet-18 ($1.11\times$). At $K=64$, the cluster achieves $643.47\text{ tokens/s}$ ($1.80\times$ speedup, $89.8\%$ weak-scaling efficiency) on GPT-2 Small, $4.81\text{ clips/s}$ ($1.75\times$, $87.5\%$ efficiency) on Whisper-Tiny, and $181.07\text{ images/s}$ ($1.60\times$, $80.0\%$ efficiency) on ResNet-18. Stopwatch breakdown confirms that the compute-to-communication ratio $\Gamma = T_{\text{comp}} / T_{\text{comm}}$ inverts from $0.056 \to 8.922$ (GPT-2), $0.033 \to 7.706$ (Whisper-Tiny), and $0.022 \to 4.711$ (ResNet-18). Fixed-global-batch ablations and continuous 1~Hz telemetry traces ($18.4\text{ h}$ and $3.58\text{ h}$, $0\text{ MB}$ swap) confirm that scaling arises strictly from weak-scaling compute amortization with zero memory thrashing.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Distributed Deep Learning, Commodity CPU Clusters, Fast Ethernet, Gradient Accumulation, Communication Amortization, PyTorch DDP, Gloo.
+\end{IEEEkeywords}
+
+\section{Introduction}
+State-of-the-art deep learning training relies heavily on enterprise accelerator clusters connected via 200--400~Gbps InfiniBand or NVLink fabrics. Recent work has investigated decentralized training on consumer hardware, such as 16-node Apple Silicon clusters interconnected via 40--120~Gbps Thunderbolt~5 meshes~\cite{applesilicon2025}. However, resource-constrained academic laboratories worldwide predominantly house commodity x86 desktop workstations connected through legacy 100~Mbps Fast Ethernet switches ($12.5\text{ MB/s}$ physical ceiling)---orders of magnitude slower than Thunderbolt~5 and datacenter interconnects.
+
+When standard synchronous Distributed Data Parallelism (DDP)~\cite{li2020pytorch} is deployed naively ($K=1$) across such commodity nodes, each microbatch triggers a blocking collective \texttt{AllReduce} over the 100~Mbps network. For models such as GPT-2 Small ($124.4\text{M}$ parameters, $\approx 497.8\text{ MB}$ \texttt{float32} gradients), a single barrier stalls execution for over $41\text{ s}$, leaving CPU cores idle for $>94\%$ of wall-clock step time.
+
+This paper addresses a fundamental systems question: \textit{Can commodity desktop PCs interconnected over legacy 100~Mbps Fast Ethernet deliver positive distributed speedup across Vision, Language, and Speech workloads purely through algorithmic communication amortization?} We present four contributions:
+\begin{enumerate}
+    \item \textbf{Tri-Modal Bare-Metal Characterization:} We benchmark ResNet-18 (11.2M, Vision)~\cite{he2016deep}, Whisper-Tiny (37.8M, Speech)~\cite{radford2023robust}, and GPT-2 Small (124.4M, LLM)~\cite{radford2019language} under an identical 2-node, 12-core, 100~Mbps Fast Ethernet protocol.
+    \item \textbf{Analytical Crossover \& Bottleneck Inversion:} We formulate and empirically confirm the exact accumulation threshold $K_{\text{crossover}}$ where 2-node cluster throughput surpasses single-node execution ($S_2 > 1.0\times$), inverting $\Gamma = T_{\text{comp}} / T_{\text{comm}}$ from $<0.06$ to $4.71\text{--}8.92$.
+    \item \textbf{Fixed-Global-Batch Ablation:} We isolate accumulation step scaling from global batch size, proving that holding global batch constant yields flat throughput while weak-scaling accumulation unlocks up to $89.8\%$ efficiency.
+    \item \textbf{Continuous 1~Hz Telemetry \& Sanity Checks:} We verify optimization stability via short-horizon training sanity checks on CIFAR-10~\cite{krizhevsky2009learning}, WikiText-2~\cite{merity2017pointer}, and Google Speech Commands~\cite{warden2018speech} alongside 22 hours of continuous 1~Hz hardware monitoring showing zero swap utilization.
+\end{enumerate}
+
+\section{Background and Related Work}
+PyTorch DDP~\cite{li2020pytorch} overlaps backward-pass autograd execution with ring \texttt{AllReduce} gradient buckets. While effective on high-bandwidth datacenter fabrics, overlap collapses completely when communication time vastly dominates computation ($T_{\text{comm}} \gg T_{\text{comp}}$). Recent consumer-cluster work~\cite{applesilicon2025} leverages Apple Silicon unified memory and high-speed Thunderbolt~5 interconnects across 16 Mac nodes, while low-communication methods such as Streaming and Decoupled DiLoCo~\cite{douillard2025streaming,douillard2026decoupled} reduce synchronization frequency across geo-distributed accelerators. Our work establishes the bare-metal lower bound for synchronous DDP on commodity x86 lab computers over 100~Mbps Ethernet, utilizing PyTorch's \texttt{model.no\_sync()} context manager to accumulate \texttt{float32} gradients locally in DDR4 RAM over $K-1$ microsteps before dispatching a single collective \texttt{AllReduce} on microstep $K$.
+
+\section{System Architecture and Testbed}
+Experiments were executed on two identical bare-metal workstations (\texttt{node01} Master/Rank~0, \texttt{node02} Worker/Rank~1) connected via an unmanaged 100~Mbps Fast Ethernet switch (\texttt{enp2s0}, MTU 1500). Table~\ref{tab:hardware} outlines the hardware and interconnect profile.
+
+\begin{table}[htbp]
+\caption{Physical Cluster Hardware and Network Profile}
+\label{tab:hardware}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Subsystem} & \textbf{Node 01 / Node 02 Configuration} & \textbf{Operational Notes} \\ \midrule
+Processor & Intel Core i7-12700 (12C / 20T) & 12 active intra-op threads \\
+Host Memory & 14.88 GB DDR4 per node & 29.76 GB cluster total \\
+Storage & 456.3 GB NVMe SSD & $>1{,}800\text{ MB/s}$ read/write \\
+OS / Stack & Ubuntu Linux (64-bit), PyTorch Gloo & CPU-only DDP backend \\
+Link / Rate & 100 Mbps Fast Ethernet (\texttt{enp2s0}) & 12.5 MB/s line limit \\
+\texttt{iperf3} BW & 94.7 Mbps (tx) / 94.0 Mbps (rx) & 0 packet drops observed \\
+ICMP Ping & 0.384 ms / 0.441 ms avg RTT & $\sigma = 0.054\text{ ms}$ jitter \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+To prevent Gloo from binding to virtual interfaces, we enforce \texttt{GLOO\_SOCKET\_IFNAME=enp2s0} and \texttt{TP\_SOCKET\_IFNAME=enp2s0}. PyTorch spawns 12 intra-op threads matching physical cores (avoiding hyperthreading cache thrashing), yielding $\approx 60\%$ ($12/20$) logical CPU load in system telemetry.
+
+\section{Analytical Model and Methodology}
+\subsection{Throughput and Bottleneck Ratio ($\Gamma$)}
+For $N=2$ nodes, local microbatch $B_{\text{local}}$, accumulation factor $K$, compute time $T_{\text{comp}}$, collective communication $T_{\text{comm}}$, and optimizer update $T_{\text{opt}}$, step duration and throughput are:
+\begin{equation}
+T_{\text{step}}(K) = K \cdot T_{\text{comp}} + T_{\text{comm}} + T_{\text{opt}}
+\end{equation}
+\begin{equation}
+\text{Throughput}(K) = \frac{N \cdot K \cdot B_{\text{local}}}{K \cdot T_{\text{comp}} + T_{\text{comm}} + T_{\text{opt}}} \xrightarrow{K \to \infty} N \cdot \mathcal{T}_{\text{single}}
+\end{equation}
+We define the compute-to-communication ratio:
+\begin{equation}
+\Gamma(K) = \frac{K \cdot T_{\text{comp}}}{T_{\text{comm}}}
+\end{equation}
+Training transitions from communication-dominated ($\Gamma < 1$) to compute-dominated ($\Gamma > 1$) when $K > T_{\text{comm}} / T_{\text{comp}}$. This yields crossover ($S_2 \ge 1.0\times$) at $K \ge 8$ for GPT-2 ($41.5/5.5 \approx 7.5$), $K \ge 16$ for Whisper-Tiny ($12.3/1.38 \approx 8.9$), and $K \ge 16$ for ResNet-18 ($3.8/0.28 \approx 13.5$).
+
+\subsection{Dual-Track Experimental Protocol and Timing}
+We establish two decoupled evaluation tracks:
+\begin{itemize}
+    \item \textbf{Track 1 (Controlled Microbenchmarks):} In-memory tensors isolate pure CPU execution and network \texttt{AllReduce} across $K \in \{1,2,4,8,16,32,64\}$ (3 trials $\times$ 6 timed steps following 2 warmup steps). Microsteps $1 \dots K-1$ execute within \texttt{with model.no\_sync():}.
+    \item \textbf{Track 2 (Short-Horizon Sanity Checks):} End-to-end training at $K=4$ on CIFAR-10 (ResNet-18, 2 epochs), WikiText-2 (GPT-2 Small, 15 steps), and Google Speech Commands (Whisper-Tiny, 4{,}096 16~kHz audio clips formatted to $80 \times 3000$ log-Mel spectrograms, 15 steps).
+\end{itemize}
+\textbf{Timing Definition:} Local compute time ($T_{\text{comp}}$) is measured via \texttt{time.perf\_counter()} across forward and backward passes executed inside \texttt{model.no\_sync()}, while communication time ($T_{\text{comm}}$) captures the blocking \texttt{AllReduce} synchronization and barrier wait on microstep $K$ (isolated by subtracting local compute time from total synchronized step duration).
+
+\section{Experimental Evaluation}
+
+\subsection{Single-Node Invariance}
+On a single node ($T_{\text{comm}} = 0$), throughput is invariant to accumulation between $K=1$ and $K=4$: ResNet-18 measures $114.75 \pm 0.78$ vs. $113.15 \pm 0.07\text{ img/s}$ ($98.6\%$ agreement), GPT-2 Small measures $354.20 \pm 2.26$ vs. $358.20 \pm 1.27\text{ tok/s}$ ($98.9\%$), and Whisper-Tiny measures $2.89 \pm 0.03$ vs. $2.75 \pm 0.04\text{ clips/s}$ ($95.2\%$). The $K=4$ single-node results serve as the reference baseline.
+
+\subsection{Fixed-Microbatch Scaling ($K=1 \dots 64$)}
+Table~\ref{tab:micro} and Figs.~\ref{fig:fig1a}--\ref{fig:fig2} present the multi-modal scaling trajectory. All models display tight trial variance ($\text{CV} < 2\%$) and monotonic progression from naive DDP collapse to strong distributed scaling at $K=64$.
+
+\begin{table}[htbp]
+\caption{Tri-Modal Fixed-Microbatch Scaling Summary ($\mu \pm \sigma$, 3 Trials)}
+\label{tab:micro}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+\textbf{Model} & \textbf{Config ($K$)} & \textbf{Step (s)} & \textbf{Throughput} & \textbf{$S_2$} & \textbf{$E_2$ (\%)} \\ \midrule
+ResNet-18 & 1-Node ($K=4$) & 1.132 & $113.15 \pm 0.07\text{ img/s}$ & 1.00$\times$ & 100.0\% \\
+ResNet-18 & 2N ($K=1$) & 4.116 & $15.57 \pm 0.29\text{ img/s}$ & 0.14$\times$ & 6.9\% \\
+ResNet-18 & 2N ($K=16$) & 8.162 & $125.50 \pm 1.05\text{ img/s}$ & 1.11$\times$ & 55.5\% \\
+ResNet-18 & 2N ($K=64$) & 22.626 & $\mathbf{181.07 \pm 0.90\text{ img/s}}$ & \textbf{1.60$\times$} & \textbf{80.0\%} \\ \midrule
+GPT-2 Small & 1-Node ($K=4$) & 22.869 & $358.20 \pm 1.27\text{ tok/s}$ & 1.00$\times$ & 100.0\% \\
+GPT-2 Small & 2N ($K=1$) & 47.376 & $86.47 \pm 1.27\text{ tok/s}$ & 0.24$\times$ & 12.1\% \\
+GPT-2 Small & 2N ($K=8$) & 85.160 & $384.80 \pm 0.17\text{ tok/s}$ & 1.07$\times$ & 53.7\% \\
+GPT-2 Small & 2N ($K=64$) & 407.379 & $\mathbf{643.47 \pm 0.50\text{ tok/s}}$ & \textbf{1.80$\times$} & \textbf{89.8\%} \\ \midrule
+Whisper-Tiny & 1-Node ($K=4$) & 5.811 & $2.75 \pm 0.04\text{ clips/s}$ & 1.00$\times$ & 100.0\% \\
+Whisper-Tiny & 2N ($K=1$) & 13.796 & $0.58 \pm 0.00\text{ clips/s}$ & 0.21$\times$ & 10.5\% \\
+Whisper-Tiny & 2N ($K=8$) & 23.445 & $2.73 \pm 0.00\text{ clips/s}$ & 0.99$\times$ & 49.6\% \\
+Whisper-Tiny & 2N ($K=16$) & 34.833 & $3.67 \pm 0.02\text{ clips/s}$ & 1.33$\times$ & 66.7\% \\
+Whisper-Tiny & 2N ($K=64$) & 106.385 & $\mathbf{4.81 \pm 0.01\text{ clips/s}}$ & \textbf{1.75$\times$} & \textbf{87.5\%} \\ \bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\columnwidth]{Figure_1a_ResNet18_throughput.png}
+\caption{ResNet-18 training throughput vs. gradient accumulation steps ($K$), crossing single-node parity at $K=16$.}
+\label{fig:fig1a}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\columnwidth]{Figure_1b_GPT2_throughput.png}
+\caption{GPT-2 Small training throughput vs. gradient accumulation steps ($K$), crossing single-node parity at $K=8$.}
+\label{fig:fig1b}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\columnwidth]{Figure_1c_WhisperTiny_throughput.png}
+\caption{Whisper-Tiny training throughput vs. gradient accumulation steps ($K$), crossing single-node parity at $K=16$.}
+\label{fig:fig1c}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{Figure_2_single_vs_distributed_scaling.png}
+\caption{Distributed speedup ratio $S_2$ (a) and weak-scaling efficiency $E_2$ (b) across all three modalities as a function of $K$.}
+\label{fig:fig2}
+\end{figure}
+
+\subsection{Step-Time Decomposition and Bottleneck Inversion}
+Figs.~\ref{fig:fig3a} and~\ref{fig:fig3b} decompose step time into compute and blocking \texttt{AllReduce}. Across all $K$, \texttt{AllReduce} time remains invariant ($\approx 3.8\text{ s}$ ResNet-18, $\approx 12.2\text{ s}$ Whisper-Tiny, $\approx 41.2\text{ s}$ GPT-2 Small) because synchronized gradient volume is constant. As $K$ scales to 64, network stall drops from $94.1\% \to 10.1\%$ on GPT-2 ($\Gamma: 0.056 \to 8.922$), $96.2\% \to 11.5\%$ on Whisper-Tiny ($\Gamma: 0.033 \to 7.706$), and $97.7\% \to 17.5\%$ on ResNet-18 ($\Gamma: 0.022 \to 4.711$).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{Figure_3a_step_duration_breakdown.png}
+\caption{Tri-modal step-time decomposition illustrating invariant AllReduce overhead alongside growing compute.}
+\label{fig:fig3a}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\columnwidth]{Figure_3b_compute_to_comm_ratio.png}
+\caption{Compute-to-communication ratio $\Gamma = T_{\text{comp}} / T_{\text{comm}}$ crossing the $\Gamma = 1.0$ compute-bound threshold.}
+\label{fig:fig3b}
+\end{figure}
+
+\subsection{Fixed-Global-Batch Ablation}
+Holding global batch size constant while varying $K$ ($B_{\text{local}} = \max(1, B_{\text{global}} / (2K))$) yields flat throughput ($15.90 \to 13.93\text{ img/s}$, $87.63 \to 84.67\text{ tok/s}$, $0.59 \to 0.56\text{ clips/s}$) because each step continues to incur the full \texttt{AllReduce} penalty over identical sample totals. Distributed acceleration emerges strictly when local microbatch size is sustained and global batch expands proportionally with $K$.
+
+\subsection{Short-Horizon Optimization Sanity Checks}
+Figs.~\ref{fig:fig4a}--\ref{fig:fig4c} present short-horizon training sanity checks at $K=4$ to verify numerical gradient validity and loss descent rather than full-epoch convergence: CIFAR-10 loss drops $1.71 \to 1.27$ ($49.0\% \to 58.8\%$ top-1 test accuracy over 2 epochs), while 15-step sanity runs on WikiText-2 and Speech Commands decrease loss from $10.97 \to 7.58$ (perplexity $58{,}153 \to 1{,}968$) and $10.92 \to 6.58$ (perplexity $55{,}016 \to 720$), respectively.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\columnwidth]{Figure_4a_cifar10_convergence.png}
+\caption{CIFAR-10 distributed sanity check ($K=4$, ResNet-18, 2 epochs).}
+\label{fig:fig4a}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\columnwidth]{Figure_4b_gpt2_convergence.png}
+\caption{WikiText-2 distributed sanity check ($K=4$, GPT-2 Small, 15 steps).}
+\label{fig:fig4b}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\columnwidth]{Figure_4c_whisper_convergence.png}
+\caption{Google Speech Commands distributed sanity check ($K=4$, Whisper-Tiny, 15 steps).}
+\label{fig:fig4c}
+\end{figure}
+
+\subsection{Interconnect Characterization}
+Standalone \texttt{AllReduce} microbenchmarking across payloads from $0.1\text{ MB}$ to $500\text{ MB}$ (Fig.~\ref{fig:fig5}) reveals saturation at $10.88\text{--}10.91\text{ MB/s}$ ($87.2\%$ of wire speed) with linear latency ($R^2 = 0.9998$, $45.96\text{ s}$ at $500\text{ MB}$), confirming a strict bandwidth ceiling.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{Figure_5_bandwidth_sensitivity.png}
+\caption{Fast Ethernet interconnect profiling: collective AllReduce effective bandwidth and collective transfer latency across payload sizes.}
+\label{fig:fig5}
+\end{figure}
+
+\subsection{System Telemetry Validation (1~Hz)}
+Continuous 1~Hz hardware telemetry across both campaigns (Figs.~\ref{fig:fig6} and~\ref{fig:fig6b}) confirms $13.18\text{ GB}$ peak RAM (Vision/LLM) and $4.83\text{ GB}$ (Voice) with $0\text{ MB}$ swap paging, a $60\%$ CPU compute load ($12/20$ logical threads), and network bursts reaching $11.8\text{--}12.6\text{ MB/s}$.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{Figure_6_system_telemetry_timeline.png}
+\caption{18.4-hour continuous 1~Hz hardware telemetry during Vision and LLM campaigns (66{,}180 records, zero swap paging).}
+\label{fig:fig6}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.96\columnwidth]{Figure_6b_voice_telemetry_timeline.png}
+\caption{3.6-hour continuous 1~Hz telemetry during Whisper-Tiny Speech campaign (12{,}879 records, $4.83\text{ GB}$ peak memory, zero swap paging).}
+\label{fig:fig6b}
+\end{figure}
+
+\section{Threats to Validity and Practical Guidelines}
+This investigation focuses on a 2-node cluster under short-horizon training ($2$ epochs / $15$ steps); extensive multi-epoch generalization and $N > 2$ scaling remain open directions. For practitioners operating commodity PC clusters over Fast Ethernet, we formulate the following operational guidelines:
+\begin{enumerate}
+    \item Configure $K \ge 8$ for LLMs and $K \ge 16$ for Speech and Vision architectures.
+    \item Enclose all microsteps $1 \dots K-1$ inside \texttt{model.no\_sync()} to suppress intermediate network sync.
+    \item Pin communication sockets explicitly to physical interfaces (\texttt{GLOO\_SOCKET\_IFNAME=enp2s0}).
+    \item Limit local microbatch size to prevent host memory saturation and avoid operating system swap paging.
+\end{enumerate}
+
+\section{Conclusion}
+Legacy 100~Mbps Fast Ethernet ($12.5\text{ MB/s}$ physical ceiling) need not preclude commodity academic PC laboratories from performing distributed deep learning. Across Vision (ResNet-18), Language (GPT-2 Small), and Speech (Whisper-Tiny) modalities, algorithmic communication amortization via \texttt{model.no\_sync()} gradient accumulation inverts the compute-to-communication ratio $\Gamma$ from $<0.06$ to $4.71\text{--}8.92$, transforming naive DDP collapse ($0.14\times\text{--}0.24\times$) into $1.60\times\text{--}1.80\times$ 2-node speedup ($80.0\%\text{--}89.8\%$ weak-scaling efficiency) at $K=64$ once accumulation exceeds the crossover threshold ($K \ge 8$ for LLMs, $K \ge 16$ for Vision and Speech). Our fixed-global-batch ablation confirms that this acceleration stems strictly from weak-scaling compute amortization, while 22 hours of 1~Hz hardware telemetry and short-horizon training sanity checks verify zero swap paging and stable optimization without any hardware upgrades. Future work will extend this empirical framework to $N > 2$ commodity workstations and full multi-epoch accuracy equivalence.
+
+\FloatBarrier
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
