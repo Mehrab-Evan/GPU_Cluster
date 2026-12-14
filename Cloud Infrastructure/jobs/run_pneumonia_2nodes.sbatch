@@ -17,6 +17,11 @@ export NCCL_SOCKET_IFNAME=enp3s0
 echo "Running Pneumonia EfficientNet-B0 (2-Node DDP) | Master: $MASTER_ADDR:$MASTER_PORT"
 
 srun bash -c '
+    if [ ! -d /tmp/chest-xray-pneumonia/chest_xray ]; then
+        echo "[$(hostname)] Staging dataset to local /tmp SSD..."
+        mkdir -p /tmp/chest-xray-pneumonia
+        cp -r /home/cluster/cloud_workspace/data/chest-xray-pneumonia/chest_xray /tmp/chest-xray-pneumonia/
+    fi
     source /home/cluster/cloud_workspace/.venv/bin/activate
     cd /home/cluster/cloud_workspace
     torchrun \
@@ -26,5 +31,5 @@ srun bash -c '
         --rdzv_id=$SLURM_JOB_ID \
         --rdzv_backend=c10d \
         --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
-        src/train_pneumonia_ddp.py --amp
+        src/train_pneumonia_ddp.py --amp --batch-size 64 --data-dir /tmp/chest-xray-pneumonia
 '

@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--data-dir", type=str, default="data/chest-xray-pneumonia")
     args = parser.parse_args()
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -71,7 +72,7 @@ def main():
         torch.cuda.set_device(local_rank)
 
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
-    data_dir = Path("data/chest-xray-pneumonia")
+    data_dir = Path(args.data_dir)
     dataset_root = prepare_dataset(data_dir, rank)
 
     if rank == 0:
