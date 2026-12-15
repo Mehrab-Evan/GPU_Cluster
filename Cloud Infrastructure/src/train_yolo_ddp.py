@@ -139,6 +139,11 @@ def main():
     local_rank = int(os.environ.get("LOCAL_RANK", "0")) if is_ddp else 0
     mode_str = "ddp" if is_ddp else "single"
 
+    if is_ddp and not dist.is_initialized():
+        dist.init_process_group(backend="nccl")
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+
     out_dir = pathlib.Path(args.out_dir)
     if is_rank_zero():
         out_dir.mkdir(parents=True, exist_ok=True)
