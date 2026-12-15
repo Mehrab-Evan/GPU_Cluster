@@ -28,5 +28,5 @@ srun bash -c '
         --rdzv_id=$SLURM_JOB_ID \
         --rdzv_backend=c10d \
         --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
-        src/train_yolo_ddp.py --amp --batch-size 16
+        src/train_yolo_ddp.py --amp --batch-size 8
 '
