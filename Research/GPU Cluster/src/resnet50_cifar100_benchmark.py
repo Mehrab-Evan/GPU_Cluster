@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Single-file Deep Learning Benchmark: ResNet-50 on CIFAR-100 (224x224)
+Optimized Deep Learning Benchmark: ResNet-50 on CIFAR-100 (224x224)
 Supports 1-Node (--single-only) and 2-Node DDP (torch.distributed.run).
-- Auto-downloads CIFAR-100 (50,000 train / 10,000 test)
-- Saves per-epoch metrics to results/benchmark_epochs.csv
-- Saves run summary + 1-Node vs 2-Node speedup to results/benchmark_summary.csv
-- Automatically plots all graphs to results/plots/
+Optimizations:
+- Distributed Validation (50/50 split across nodes)
+- Persistent DataLoader workers + Prefetching (reduces CPU Resize bottleneck)
+- cuDNN benchmark mode + DDP bucket tuning for 1 Gbps LAN
+- Local /tmp storage default to avoid NFS bottleneck
 """
 
 import argparse
@@ -44,7 +45,7 @@ def sync_cuda():
         torch.cuda.synchronize()
 
 
-def evaluate(model, loader, criterion, device, use_amp: bool):
+def evaluate(model, loader, criterion, device, use_amp: bool, is_ddp: bool):
     model.eval()
     total_loss, total_correct, total_samples = 0.0, 0, 0
     with torch.no_grad():
@@ -58,6 +59,12 @@ def evaluate(model, loader, criterion, device, use_amp: bool):
             total_loss += loss.item() * bs
             total_correct += (logits.argmax(dim=1) == labels).sum().item()
             total_samples += bs
+
+    if is_ddp:
+        stats = torch.tensor([total_loss, total_correct, total_samples], dtype=torch.float64, device=device)
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+        return (stats[0] / stats[2]).item(), (stats[1] / stats[2]).item()
+
     return total_loss / total_samples, total_correct / total_samples
 
 
@@ -123,15 +130,15 @@ def generate_plots(out_dir: pathlib.Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="ResNet-50 CIFAR-100 1-Node vs 2-Node DDP Benchmark")
-    parser.add_argument("--data-dir", type=str, default="data/cifar100")
+    parser = argparse.ArgumentParser(description="Optimized ResNet-50 CIFAR-100 1-Node vs 2-Node DDP Benchmark")
+    parser.add_argument("--data-dir", type=str, default="/tmp/cifar100", help="Use local /tmp SSD for fast I/O")
     parser.add_argument("--out-dir", type=str, default="results")
     parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=64, help="64 works well with FP16 on 6GB RTX 3050")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--amp", action="store_true", help="Enable FP16 mixed precision")
-    parser.add_argument("--grad-accum", type=int, default=8, help="Gradient accumulation steps (uses DDP no_sync)")
+    parser.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (uses DDP no_sync)")
     parser.add_argument("--single-only", action="store_true", help="Run on 1 GPU without DDP")
     args = parser.parse_args()
 
@@ -149,6 +156,7 @@ def main():
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
         torch.cuda.set_device(device)
+        torch.backends.cudnn.benchmark = True  # Fixed 224x224 input speedup
 
     mode_str = "ddp" if is_ddp else "single"
     out_dir = pathlib.Path(args.out_dir)
@@ -161,8 +169,8 @@ def main():
             flush=True,
         )
 
-    # Download CIFAR-100 on rank 0 first
-    if rank == 0:
+    # Download dataset locally on each node's local disk (/tmp)
+    if local_rank == 0:
         datasets.CIFAR100(root=args.data_dir, train=True, download=True)
         datasets.CIFAR100(root=args.data_dir, train=False, download=True)
     if is_ddp:
@@ -170,13 +178,13 @@ def main():
 
     norm = transforms.Normalize(mean=[0.5071, 0.4867, 0.4408], std=[0.2675, 0.2565, 0.2761])
     train_tf = transforms.Compose([
-        transforms.Resize((224, 224)),
+        transforms.Resize((224, 224), antialias=True),
         transforms.RandomHorizontalFlip(),
         transforms.ToTensor(),
         norm,
     ])
     val_tf = transforms.Compose([
-        transforms.Resize((224, 224)),
+        transforms.Resize((224, 224), antialias=True),
         transforms.ToTensor(),
         norm,
     ])
@@ -185,18 +193,39 @@ def main():
     val_ds = datasets.CIFAR100(root=args.data_dir, train=False, download=False, transform=val_tf)
 
     train_sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, seed=SEED) if is_ddp else None
+    val_sampler = DistributedSampler(val_ds, num_replicas=world_size, rank=rank, shuffle=False) if is_ddp else None
+
+    use_persistent = args.num_workers > 0
+    loader_kwargs = {
+        "num_workers": args.num_workers,
+        "pin_memory": torch.cuda.is_available(),
+        "persistent_workers": use_persistent,
+    }
+    if use_persistent:
+        loader_kwargs["prefetch_factor"] = 2
+
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=(train_sampler is None),
         sampler=train_sampler,
-        num_workers=args.num_workers,
-        pin_memory=torch.cuda.is_available(),
+        **loader_kwargs,
     )
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=torch.cuda.is_available())
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        sampler=val_sampler,
+        **loader_kwargs,
+    )
 
     base_model = resnet50(weights=None, num_classes=100).to(device)
-    model = DDP(base_model, device_ids=[local_rank]) if (is_ddp and torch.cuda.is_available()) else (DDP(base_model) if is_ddp else base_model)
+    if is_ddp and torch.cuda.is_available():
+        model = DDP(base_model, device_ids=[local_rank], bucket_cap_mb=25)
+    elif is_ddp:
+        model = DDP(base_model)
+    else:
+        model = base_model
 
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -264,7 +293,8 @@ def main():
         throughput = global_samples / ep_time
         scheduler.step()
 
-        val_loss, val_acc = evaluate(base_model, val_loader, criterion, device, use_amp)
+        # Pass `model` (DDP-wrapped) or `base_model` safely with distributed sampler
+        val_loss, val_acc = evaluate(model, val_loader, criterion, device, use_amp, is_ddp)
         peak_vram_mb = (torch.cuda.max_memory_allocated(device) / (1024 ** 2)) if torch.cuda.is_available() else 0.0
 
         if rank == 0:

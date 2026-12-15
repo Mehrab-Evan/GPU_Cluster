@@ -5,7 +5,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:1
 #SBATCH --output=/home/cluster/cloud_workspace/logs/%x_%j.out
-#SBATCH --error=/home/cluster/cloud_workspace/logs/%x_%j.err
+#SBATCH --error=/home/cluster/cloud_workspace/logs/%x_%j.erru kno
 
 set -euo pipefail
 export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
