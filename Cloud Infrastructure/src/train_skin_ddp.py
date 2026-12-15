@@ -4,11 +4,14 @@ import os
 import subprocess
 import time
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from sklearn.metrics import classification_report
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler
 from torchvision import datasets, models, transforms
@@ -48,6 +51,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=15)
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--data-dir", type=str, default="data/skin-cancer")
     args = parser.parse_args()
@@ -67,9 +71,9 @@ def main():
     if rank == 0:
         gpu_name = torch.cuda.get_device_name(device) if torch.cuda.is_available() else "CPU"
         print(
-            f"[Setup] Model=DenseNet-121 | Mode={'DDP' if is_ddp else 'SINGLE'} | "
+            f"[Setup] Model=MobileNetV2 | Mode={'DDP' if is_ddp else 'SINGLE'} | "
             f"WorldSize={world_size} | Device={gpu_name} | Epochs={args.epochs} | "
-            f"BatchSize={args.batch_size}/GPU",
+            f"BatchSize={args.batch_size}/GPU | GradAccum={args.grad_accum}",
             flush=True,
         )
 
@@ -100,8 +104,9 @@ def main():
     )
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, num_workers=2, pin_memory=True)
 
-    model = models.densenet121(weights=models.DenseNet121_Weights.DEFAULT)
-    model.classifier = nn.Linear(model.classifier.in_features, len(train_ds.classes))
+    # Same lightweight MobileNetV2 architecture as train_kidney_ddp.py (~3.5M params -> ~14 MB sync)
+    model = models.mobilenet_v2(weights=models.MobileNet_V2_Weights.DEFAULT)
+    model.classifier[1] = nn.Linear(model.classifier[1].in_features, len(train_ds.classes))
     model = model.to(device)
     if is_ddp:
         model = DDP(model, device_ids=[local_rank])
@@ -116,16 +121,23 @@ def main():
         model.train()
         ep_start = time.time()
         correct, total, loss_sum = 0, 0, 0.0
+        optimizer.zero_grad()
 
-        for x, y in train_loader:
+        for step, (x, y) in enumerate(train_loader):
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-            optimizer.zero_grad()
-            out = model(x)
-            loss = criterion(out, y)
-            loss.backward()
-            optimizer.step()
+            is_sync_step = ((step + 1) % args.grad_accum == 0) or ((step + 1) == len(train_loader))
+            sync_ctx = nullcontext() if (not is_ddp or is_sync_step) else model.no_sync()
 
-            loss_sum += loss.item() * x.size(0)
+            with sync_ctx:
+                out = model(x)
+                loss = criterion(out, y) / args.grad_accum
+                loss.backward()
+
+            if is_sync_step:
+                optimizer.step()
+                optimizer.zero_grad()
+
+            loss_sum += loss.item() * args.grad_accum * x.size(0)
             correct += (out.argmax(1) == y).sum().item()
             total += x.size(0)
 
@@ -141,14 +153,18 @@ def main():
     total_time = time.time() - total_start
     if rank == 0:
         model.eval()
-        test_correct, test_total = 0, 0
+        all_preds, all_labels = [], []
         with torch.no_grad():
             for x, y in test_loader:
-                x, y = x.to(device), y.to(device)
-                test_correct += (model(x).argmax(1) == y).sum().item()
-                test_total += x.size(0)
-        test_acc = test_correct / test_total
+                x = x.to(device)
+                preds = model(x).argmax(1).cpu().numpy()
+                all_preds.extend(preds)
+                all_labels.extend(y.numpy())
+
+        test_acc = float(np.mean(np.array(all_preds) == np.array(all_labels)))
         peak_vram = torch.cuda.max_memory_allocated(device) / (1024 ** 2) if torch.cuda.is_available() else 0.0
+        print("\n=== Classification Report (Test Set) ===")
+        print(classification_report(all_labels, all_preds, target_names=train_ds.classes, digits=4))
         print(f"[Benchmark] Mode={'DDP' if is_ddp else 'SINGLE'} | WorldSize={world_size} | TestAcc={test_acc:.4f} | TotalTime={total_time:.2f}s | PeakVRAM={peak_vram:.1f} MB")
 
         Path("results").mkdir(exist_ok=True)
